@@ -71,6 +71,176 @@ def xml_attr(value: str | None) -> str:
     return escape(value or "", {'"': '&quot;'})
 
 
+def is_landing_ebook_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.netloc.lower()
+    return host.endswith("readanybook.com") and "/ebook/" in parsed.path
+
+
+def extract_file_urls_from_text(text: str) -> set[str]:
+    normalized = text.replace("\\/", "/").replace("&amp;", "&")
+    pattern = re.compile(r"https?://files\.readanybook\.com[^\s\"'<>]+", re.IGNORECASE)
+    return {normalize_url(match.group(0).rstrip(",);]")) for match in pattern.finditer(normalized)}
+
+
+def choose_start_file_url(file_urls: list[str]) -> str | None:
+    html_urls = [u for u in file_urls if urllib.parse.urlparse(u).path.lower().endswith(HTML_EXTENSIONS)]
+    if not html_urls:
+        return None
+
+    for preferred in ("index_split_1", "chapter1", "title", "cover"):
+        for url in html_urls:
+            name = Path(urllib.parse.urlparse(url).path).name.lower()
+            if preferred in name:
+                return url
+
+    return sorted(html_urls, key=natural_key)[0]
+
+
+def discover_uid_opf_from_toc(session: requests.Session, toc_url: str) -> str | None:
+    try:
+        response = session.get(toc_url, timeout=20)
+        response.raise_for_status()
+        root = ET.fromstring(response.content)
+        uid_meta = root.find("ncx:head/ncx:meta[@name='dtb:uid']", NCX_NS)
+        if uid_meta is None:
+            return None
+        uid = (uid_meta.attrib.get("content") or "").strip()
+        if not uid:
+            return None
+        candidate = normalize_url(urllib.parse.urljoin(toc_url, f"{uid}.opf"))
+        if url_exists(session, candidate):
+            return candidate
+    except Exception:
+        return None
+    return None
+
+
+def discover_opf_from_root(session: requests.Session, root_url: str) -> str | None:
+    if not root_url.endswith("/"):
+        root_url = root_url + "/"
+
+    candidates = [
+        urllib.parse.urljoin(root_url, "content.opf"),
+        urllib.parse.urljoin(root_url, "package.opf"),
+    ]
+
+    for candidate in candidates:
+        if url_exists(session, candidate):
+            return normalize_url(candidate)
+
+    toc_url = urllib.parse.urljoin(root_url, "toc.ncx")
+    if url_exists(session, toc_url):
+        uid_opf = discover_uid_opf_from_toc(session, toc_url)
+        if uid_opf:
+            return uid_opf
+
+    return None
+
+
+def discover_from_landing_page(session: requests.Session, landing_url: str) -> dict | None:
+    response = session.get(landing_url, timeout=20)
+    response.raise_for_status()
+
+    urls = set(extract_file_urls_from_text(response.text))
+
+    soup = BeautifulSoup(response.text, "html.parser")
+    for tag, attr in (("a", "href"), ("iframe", "src"), ("script", "src"), ("link", "href")):
+        for element in soup.find_all(tag):
+            if not element.has_attr(attr):
+                continue
+            candidate = element[attr].strip()
+            if "files.readanybook.com" in candidate:
+                urls.add(normalize_url(urllib.parse.urljoin(landing_url, candidate)))
+
+    data_link_bases: list[str] = []
+    for element in soup.find_all(attrs={"data-link": True}):
+        raw_link = (element.get("data-link") or "").strip()
+        if not raw_link:
+            continue
+        candidate = normalize_url(urllib.parse.urljoin(landing_url, raw_link))
+        if "files.readanybook.com" in candidate:
+            if not candidate.endswith("/"):
+                candidate = candidate + "/"
+            data_link_bases.append(candidate)
+
+    if data_link_bases:
+        preferred_bases = []
+        for base in sorted(set(data_link_bases), key=natural_key):
+            # Some books are rooted directly under base/, others under base/ops/.
+            root_candidates = [base, urllib.parse.urljoin(base, "ops/")]
+            for root in root_candidates:
+                opf_candidate = discover_opf_from_root(session, root)
+                if not opf_candidate:
+                    continue
+
+                preferred_bases.append(root)
+                urls.add(opf_candidate)
+
+                toc_candidate = urllib.parse.urljoin(root, "toc.ncx")
+                if url_exists(session, toc_candidate):
+                    urls.add(toc_candidate)
+
+                for page_name in (
+                    "index_split_1.html",
+                    "title.xhtml",
+                    "title.html",
+                    "chapter1.xhtml",
+                    "chapter1.html",
+                    "part1.xhtml",
+                    "part1.html",
+                    "xhtml/chapter1.html",
+                    "xhtml/title.html",
+                ):
+                    page_url = urllib.parse.urljoin(root, page_name)
+                    if url_exists(session, page_url):
+                        urls.add(page_url)
+
+        if preferred_bases:
+            # keep strongest base first in case multiple mirrors are present
+            strongest = preferred_bases[0]
+            urls = {
+                u
+                for u in urls
+                if ("files.readanybook.com" not in u)
+                or u.startswith(strongest)
+                or u.endswith("moby-dick.jpg")
+                or u.endswith("the-big-splash.jpg")
+            }
+
+    if not urls:
+        return None
+
+    opf_url = None
+    opf_candidates = sorted(
+        [u for u in urls if urllib.parse.urlparse(u).path.lower().endswith(".opf")],
+        key=natural_key,
+    )
+    if opf_candidates:
+        opf_url = opf_candidates[0]
+
+    start_url = choose_start_file_url(sorted(urls, key=natural_key))
+    if not start_url and opf_url:
+        try:
+            parsed = parse_official_opf(session, opf_url)
+            first_html = next(
+                (item["url"] for item in parsed["manifest"] if item["href"].lower().endswith(HTML_EXTENSIONS)),
+                None,
+            )
+            start_url = first_html
+        except Exception:
+            start_url = None
+
+    if not start_url:
+        return None
+
+    return {
+        "start_url": start_url,
+        "opf_url": opf_url,
+        "discovered_urls": sorted(urls, key=natural_key),
+    }
+
+
 def media_type_from_filename(name: str) -> str:
     ext = Path(name).suffix.lower()
     return {
@@ -102,12 +272,19 @@ def make_base_dir_url(start_url: str) -> str:
 def derive_ops_root_url(url: str) -> str | None:
     parsed = urllib.parse.urlparse(url)
     match = re.search(r"/ops(?:/|$)", parsed.path)
-    if not match:
+    if match:
+        ops_path = parsed.path[: match.end()]
+        if not ops_path.endswith("/"):
+            ops_path += "/"
+        return f"{parsed.scheme}://{parsed.netloc}{ops_path}"
+
+    # Fallback for books that are not under /ops/, e.g. .../moby-dick.txt/content.opf
+    folder = os.path.dirname(parsed.path)
+    if not folder.endswith("/"):
+        folder += "/"
+    if folder == "/":
         return None
-    ops_path = parsed.path[: match.end()]
-    if not ops_path.endswith("/"):
-        ops_path += "/"
-    return f"{parsed.scheme}://{parsed.netloc}{ops_path}"
+    return f"{parsed.scheme}://{parsed.netloc}{folder}"
 
 
 def should_fetch_url(url: str, base_url: str) -> bool:
@@ -402,16 +579,32 @@ def crawl_and_download(
     opf_url: str | None = None,
 ) -> dict:
     start_url = normalize_url(start_url)
-    base_dir_url = make_base_dir_url(start_url)
-    ops_root_url = derive_ops_root_url(opf_url or start_url)
-    ensure_dir(download_dir)
-
     session = requests.Session()
     session.headers.update(
         {
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
         }
     )
+
+    discovered = None
+    if is_landing_ebook_url(start_url):
+        try:
+            discovered = discover_from_landing_page(session, start_url)
+        except Exception as exc:
+            print(f"WARN: failed to resolve landing page routes ({start_url}): {exc}")
+
+    if discovered:
+        print(
+            "Resolved landing URL to file routes: "
+            f"start_url='{discovered['start_url']}', opf_url='{discovered['opf_url'] or 'none'}'"
+        )
+        start_url = discovered["start_url"]
+        if not opf_url and discovered.get("opf_url"):
+            opf_url = discovered["opf_url"]
+
+    base_dir_url = make_base_dir_url(start_url)
+    ops_root_url = derive_ops_root_url(opf_url or start_url)
+    ensure_dir(download_dir)
 
     official_opf = None
     effective_opf_url = normalize_url(opf_url) if opf_url else discover_official_opf_url(session, start_url)

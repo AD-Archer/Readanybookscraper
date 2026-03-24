@@ -24,6 +24,16 @@ uv run main.py \
 	--max-pages 1000
 ```
 
+Landing-page mode (single highest URL):
+
+```bash
+cd /Users/arch/Projects/book
+uv run main.py \
+	"https://www.readanybook.com/ebook/moby-dick-565572" \
+	--name moby-dick \
+	--max-pages 2000
+```
+
 ## Output Layout
 
 Running with `--name the-big-splash` produces:
@@ -39,11 +49,13 @@ The script will not write generated files outside of `output/`.
 
 ## Script Arguments
 
-- `start_url` (required): starting chapter URL (chapter1 is best)
+- `start_url` (required): either a direct content URL (chapter/title page) or a top-level readanybook ebook URL
 - `--name` (optional): output folder/EPUB base name, default `book`
 - `--max-pages` (optional): max files to download, default `1000`
+- `--opf-url` (optional): explicit OPF URL override if auto-discovery misses it
 
 ## Notes
 
 - If the source page does not have next/previous links, the script still tries numbered discovery (`chapter1`, `chapter2`, ...).
+- For readanybook landing pages, the script attempts to extract file routes and OPF automatically.
 - Some hosts may throttle/block scraping; rerun or reduce frequency if needed.
