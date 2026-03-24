@@ -844,8 +844,8 @@ def build_epub(download_dir: Path, epub_path: Path, title: str, official_opf: di
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Scrape a hosted EPUB and rebuild it locally.")
-    parser.add_argument("start_url", help="Chapter URL to start from (chapter1 recommended)")
-    parser.add_argument("--name", default="book", help="Output folder/epub base name")
+    parser.add_argument("start_url", nargs="?", help="Chapter URL to start from (chapter1 recommended)")
+    parser.add_argument("--name", default=None, help="Output folder/epub base name")
     parser.add_argument("--max-pages", type=int, default=1000, help="Maximum files to download")
     parser.add_argument(
         "--opf-url",
@@ -855,13 +855,34 @@ def parse_args():
     return parser.parse_args()
 
 
-def main():
-    args = parse_args()
-    start_url = normalize_url(args.start_url.strip("\"'"))
+def prompt_for_missing_inputs(args) -> tuple[str, str]:
+    start_url = (args.start_url or "").strip().strip("\"'")
+    name = (args.name or "").strip()
+
+    if not start_url:
+        if not sys.stdin.isatty():
+            raise SystemExit("start_url is required (pass as argument or run interactively).")
+        start_url = input("Enter book URL: ").strip().strip("\"'")
+
+    if not name:
+        if sys.stdin.isatty():
+            entered_name = input("Enter output name [book]: ").strip()
+            name = entered_name or "book"
+        else:
+            name = "book"
+
     if not start_url:
         raise SystemExit("start_url is required")
 
-    name = slugify(args.name)
+    return start_url, name
+
+
+def main():
+    args = parse_args()
+    raw_start_url, raw_name = prompt_for_missing_inputs(args)
+    start_url = normalize_url(raw_start_url)
+
+    name = slugify(raw_name)
     output_root = Path("output") / name
     download_dir = output_root / "downloaded"
     epub_path = output_root / f"{name}.epub"

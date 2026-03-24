@@ -24,6 +24,13 @@ uv run main.py \
 	--max-pages 1000
 ```
 
+Interactive mode (prompts for URL and output name):
+
+```bash
+cd /Users/arch/Projects/book
+uv run main.py
+```
+
 Landing-page mode (single highest URL):
 
 ```bash
