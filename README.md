@@ -1,4 +1,4 @@
-# Book Scraper (Single Script)
+# Read Any Book Scraper (Single Script)
 
 This repository contains one Python script that:
 

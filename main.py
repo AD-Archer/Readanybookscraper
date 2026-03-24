@@ -10,6 +10,8 @@ import re
 import sys
 import urllib.parse
 import zipfile
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
 from collections import deque
 from pathlib import Path
 
@@ -32,6 +34,13 @@ ASSET_EXTENSIONS = (
     ".woff2",
 )
 
+OPF_NS = {
+    "opf": "http://www.idpf.org/2007/opf",
+    "dc": "http://purl.org/dc/elements/1.1/",
+}
+
+NCX_NS = {"ncx": "http://www.daisy.org/z3986/2005/ncx/"}
+
 
 def natural_key(value: str):
     return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", value)]
@@ -52,6 +61,14 @@ def slugify(value: str) -> str:
 
 def ensure_dir(path: Path):
     path.mkdir(parents=True, exist_ok=True)
+
+
+def xml_text(value: str | None) -> str:
+    return escape(value or "")
+
+
+def xml_attr(value: str | None) -> str:
+    return escape(value or "", {'"': '&quot;'})
 
 
 def media_type_from_filename(name: str) -> str:
@@ -82,6 +99,17 @@ def make_base_dir_url(start_url: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}{folder}/"
 
 
+def derive_ops_root_url(url: str) -> str | None:
+    parsed = urllib.parse.urlparse(url)
+    match = re.search(r"/ops(?:/|$)", parsed.path)
+    if not match:
+        return None
+    ops_path = parsed.path[: match.end()]
+    if not ops_path.endswith("/"):
+        ops_path += "/"
+    return f"{parsed.scheme}://{parsed.netloc}{ops_path}"
+
+
 def should_fetch_url(url: str, base_url: str) -> bool:
     parsed = urllib.parse.urlparse(url)
     base = urllib.parse.urlparse(base_url)
@@ -90,6 +118,153 @@ def should_fetch_url(url: str, base_url: str) -> bool:
     if parsed.netloc and parsed.netloc != base.netloc:
         return False
     return True
+
+
+def parse_official_opf(session: requests.Session, opf_url: str) -> dict:
+    response = session.get(opf_url, timeout=20)
+    response.raise_for_status()
+
+    root = ET.fromstring(response.content)
+
+    metadata = {
+        "title": "book",
+        "language": "en",
+        "identifier": "urn:uuid:00000000-0000-0000-0000-000000000000",
+        "creator": None,
+        "publisher": None,
+        "date": None,
+        "rights": None,
+        "coverage": None,
+        "type": None,
+        "format": None,
+        "description": None,
+        "cover_id": None,
+    }
+
+    metadata_node = root.find("opf:metadata", OPF_NS)
+    if metadata_node is not None:
+        title = metadata_node.find("dc:title", OPF_NS)
+        language = metadata_node.find("dc:language", OPF_NS)
+        identifier = metadata_node.find("dc:identifier", OPF_NS)
+        creator = metadata_node.find("dc:creator", OPF_NS)
+        publisher = metadata_node.find("dc:publisher", OPF_NS)
+        date = metadata_node.find("dc:date", OPF_NS)
+        rights = metadata_node.find("dc:rights", OPF_NS)
+        coverage = metadata_node.find("dc:coverage", OPF_NS)
+        dc_type = metadata_node.find("dc:type", OPF_NS)
+        dc_format = metadata_node.find("dc:format", OPF_NS)
+        description = metadata_node.find("dc:description", OPF_NS)
+
+        if title is not None and title.text:
+            metadata["title"] = title.text.strip()
+        if language is not None and language.text:
+            metadata["language"] = language.text.strip()
+        if identifier is not None and identifier.text:
+            metadata["identifier"] = identifier.text.strip()
+        if creator is not None and creator.text:
+            metadata["creator"] = creator.text.strip()
+        if publisher is not None and publisher.text:
+            metadata["publisher"] = publisher.text.strip()
+        if date is not None and date.text:
+            metadata["date"] = date.text.strip()
+        if rights is not None and rights.text:
+            metadata["rights"] = rights.text.strip()
+        if coverage is not None and coverage.text:
+            metadata["coverage"] = coverage.text.strip()
+        if dc_type is not None and dc_type.text:
+            metadata["type"] = dc_type.text.strip()
+        if dc_format is not None and dc_format.text:
+            metadata["format"] = dc_format.text.strip()
+        if description is not None and description.text:
+            metadata["description"] = description.text.strip()
+
+        for meta in metadata_node.findall("opf:meta", OPF_NS):
+            if (meta.attrib.get("name") or "").lower() == "cover":
+                metadata["cover_id"] = meta.attrib.get("content")
+                break
+
+    manifest = []
+    manifest_node = root.find("opf:manifest", OPF_NS)
+    if manifest_node is not None:
+        for item in manifest_node.findall("opf:item", OPF_NS):
+            item_id = item.attrib.get("id")
+            href = item.attrib.get("href")
+            media_type = item.attrib.get("media-type")
+            if not item_id or not href:
+                continue
+            manifest.append(
+                {
+                    "id": item_id,
+                    "href": href,
+                    "media_type": media_type or media_type_from_filename(href),
+                    "url": normalize_url(urllib.parse.urljoin(opf_url, href)),
+                }
+            )
+
+    spine = []
+    spine_node = root.find("opf:spine", OPF_NS)
+    if spine_node is not None:
+        for itemref in spine_node.findall("opf:itemref", OPF_NS):
+            idref = itemref.attrib.get("idref")
+            if idref:
+                spine.append(
+                    {
+                        "idref": idref,
+                        "linear": itemref.attrib.get("linear", "yes"),
+                    }
+                )
+
+    guide = []
+    guide_node = root.find("opf:guide", OPF_NS)
+    if guide_node is not None:
+        for ref in guide_node.findall("opf:reference", OPF_NS):
+            href = ref.attrib.get("href")
+            if not href:
+                continue
+            guide.append(
+                {
+                    "href": href,
+                    "type": ref.attrib.get("type", ""),
+                    "title": ref.attrib.get("title", ""),
+                }
+            )
+
+    return {
+        "opf_url": normalize_url(opf_url),
+        "metadata": metadata,
+        "manifest": manifest,
+        "spine": spine,
+        "guide": guide,
+    }
+
+
+def discover_official_opf_url(session: requests.Session, start_url: str) -> str | None:
+    ops_root = derive_ops_root_url(start_url)
+    if not ops_root:
+        return None
+
+    candidates = [
+        urllib.parse.urljoin(ops_root, "content.opf"),
+        urllib.parse.urljoin(ops_root, "package.opf"),
+    ]
+
+    toc_url = urllib.parse.urljoin(ops_root, "toc.ncx")
+    try:
+        toc_response = session.get(toc_url, timeout=20)
+        toc_response.raise_for_status()
+        toc_root = ET.fromstring(toc_response.content)
+        uid_meta = toc_root.find("ncx:head/ncx:meta[@name='dtb:uid']", NCX_NS)
+        if uid_meta is not None and uid_meta.attrib.get("content"):
+            uid = uid_meta.attrib["content"].strip()
+            candidates.insert(0, urllib.parse.urljoin(ops_root, f"{uid}.opf"))
+    except Exception:
+        pass
+
+    for candidate in candidates:
+        if url_exists(session, candidate):
+            return normalize_url(candidate)
+
+    return None
 
 
 def url_exists(session: requests.Session, url: str, timeout: int = 10) -> bool:
@@ -175,12 +350,18 @@ def discover_chapter_urls(
     return chapters or [start_url]
 
 
-def local_path_for_url(url: str, download_dir: Path, base_dir_url: str) -> Path:
+def local_path_for_url(url: str, download_dir: Path, base_dir_url: str, ops_root_url: str | None = None) -> Path:
     parsed = urllib.parse.urlparse(url)
     base = urllib.parse.urlparse(base_dir_url)
 
     if parsed.netloc != base.netloc:
         rel = Path(parsed.netloc) / parsed.path.lstrip("/")
+    elif ops_root_url:
+        ops_path = urllib.parse.urlparse(ops_root_url).path
+        if parsed.path.startswith(ops_path):
+            rel = Path(parsed.path[len(ops_path) :].lstrip("/"))
+        else:
+            rel = Path(parsed.path.lstrip("/"))
     else:
         rel = Path(parsed.path.lstrip("/"))
 
@@ -190,8 +371,14 @@ def local_path_for_url(url: str, download_dir: Path, base_dir_url: str) -> Path:
     return download_dir / rel
 
 
-def download_url(session: requests.Session, url: str, download_dir: Path, base_dir_url: str) -> Path | None:
-    local_path = local_path_for_url(url, download_dir, base_dir_url)
+def download_url(
+    session: requests.Session,
+    url: str,
+    download_dir: Path,
+    base_dir_url: str,
+    ops_root_url: str | None = None,
+) -> Path | None:
+    local_path = local_path_for_url(url, download_dir, base_dir_url, ops_root_url)
     if local_path.exists():
         return local_path
 
@@ -208,9 +395,15 @@ def download_url(session: requests.Session, url: str, download_dir: Path, base_d
     return local_path
 
 
-def crawl_and_download(start_url: str, download_dir: Path, max_pages: int) -> list[Path]:
+def crawl_and_download(
+    start_url: str,
+    download_dir: Path,
+    max_pages: int,
+    opf_url: str | None = None,
+) -> dict:
     start_url = normalize_url(start_url)
     base_dir_url = make_base_dir_url(start_url)
+    ops_root_url = derive_ops_root_url(opf_url or start_url)
     ensure_dir(download_dir)
 
     session = requests.Session()
@@ -220,10 +413,30 @@ def crawl_and_download(start_url: str, download_dir: Path, max_pages: int) -> li
         }
     )
 
-    chapters = discover_chapter_urls(session, start_url, base_dir_url)
-    print(f"Discovered {len(chapters)} chapter pages")
+    official_opf = None
+    effective_opf_url = normalize_url(opf_url) if opf_url else discover_official_opf_url(session, start_url)
+    if effective_opf_url:
+        try:
+            official_opf = parse_official_opf(session, effective_opf_url)
+            print(
+                "Loaded official OPF metadata: "
+                f"title='{official_opf['metadata']['title']}', "
+                f"manifest_items={len(official_opf['manifest'])}"
+            )
+        except Exception as exc:
+            print(f"WARN: failed to load official OPF ({effective_opf_url}): {exc}")
 
-    queue: deque[str] = deque(chapters)
+    if official_opf and official_opf["manifest"]:
+        seed_urls = [item["url"] for item in official_opf["manifest"]]
+        if start_url not in seed_urls:
+            seed_urls.insert(0, start_url)
+        print(f"Discovered {len(seed_urls)} files from official manifest")
+    else:
+        chapters = discover_chapter_urls(session, start_url, base_dir_url)
+        seed_urls = chapters
+        print(f"Discovered {len(chapters)} chapter pages")
+
+    queue: deque[str] = deque(seed_urls)
     seen: set[str] = set()
     downloaded_html: list[Path] = []
     downloaded_count = 0
@@ -234,7 +447,7 @@ def crawl_and_download(start_url: str, download_dir: Path, max_pages: int) -> li
             continue
         seen.add(url)
 
-        local_path = download_url(session, url, download_dir, base_dir_url)
+        local_path = download_url(session, url, download_dir, base_dir_url, ops_root_url)
         if not local_path:
             continue
 
@@ -251,10 +464,13 @@ def crawl_and_download(start_url: str, download_dir: Path, max_pages: int) -> li
                     queue.append(neighbor)
 
     print(f"Downloaded {downloaded_count} files ({len(downloaded_html)} html/xhtml pages)")
-    return sorted(set(downloaded_html), key=lambda p: natural_key(p.name))
+    return {
+        "html_pages": sorted(set(downloaded_html), key=lambda p: natural_key(p.name)),
+        "official_opf": official_opf,
+    }
 
 
-def write_opf(download_dir: Path, title: str) -> Path:
+def write_opf(download_dir: Path, title: str, official_opf: dict | None = None) -> Path:
     file_records: list[Path] = []
     xhtml_files: list[Path] = []
 
@@ -269,36 +485,116 @@ def write_opf(download_dir: Path, title: str) -> Path:
     file_records = sorted(set(file_records), key=lambda p: natural_key(str(p)))
     xhtml_files = sorted(set(xhtml_files), key=lambda p: natural_key(str(p)))
 
+    metadata = {
+        "title": title,
+        "language": "en",
+        "identifier": "urn:uuid:00000000-0000-0000-0000-000000000000",
+        "creator": None,
+        "publisher": None,
+        "date": None,
+        "rights": None,
+        "coverage": None,
+        "type": None,
+        "format": None,
+        "description": None,
+        "cover_id": None,
+    }
+    if official_opf and official_opf.get("metadata"):
+        metadata.update(official_opf["metadata"])
+
     opf_path = download_dir / "content.opf"
     with opf_path.open("w", encoding="utf-8") as f:
         f.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
         f.write('<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="BookId" version="2.0">\n')
         f.write('  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n')
-        f.write(f"    <dc:title>{title}</dc:title>\n")
-        f.write("    <dc:language>en</dc:language>\n")
-        f.write("    <dc:identifier id=\"BookId\">urn:uuid:00000000-0000-0000-0000-000000000000</dc:identifier>\n")
+        f.write(f"    <dc:title>{xml_text(metadata['title'])}</dc:title>\n")
+        f.write(f"    <dc:language>{xml_text(metadata['language'])}</dc:language>\n")
+        f.write(f"    <dc:identifier id=\"BookId\">{xml_text(metadata['identifier'])}</dc:identifier>\n")
+        if metadata["creator"]:
+            f.write(f"    <dc:creator>{xml_text(metadata['creator'])}</dc:creator>\n")
+        if metadata["publisher"]:
+            f.write(f"    <dc:publisher>{xml_text(metadata['publisher'])}</dc:publisher>\n")
+        if metadata["date"]:
+            f.write(f"    <dc:date>{xml_text(metadata['date'])}</dc:date>\n")
+        if metadata["rights"]:
+            f.write(f"    <dc:rights>{xml_text(metadata['rights'])}</dc:rights>\n")
+        if metadata["coverage"]:
+            f.write(f"    <dc:coverage>{xml_text(metadata['coverage'])}</dc:coverage>\n")
+        if metadata["type"]:
+            f.write(f"    <dc:type>{xml_text(metadata['type'])}</dc:type>\n")
+        if metadata["format"]:
+            f.write(f"    <dc:format>{xml_text(metadata['format'])}</dc:format>\n")
+        if metadata["description"]:
+            f.write(f"    <dc:description>{xml_text(metadata['description'])}</dc:description>\n")
+        if metadata["cover_id"]:
+            f.write(f"    <meta name=\"cover\" content=\"{xml_attr(metadata['cover_id'])}\"/>\n")
         f.write("  </metadata>\n")
         f.write("  <manifest>\n")
-        f.write('    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>\n')
+        if official_opf and official_opf.get("manifest"):
+            written_ids = set()
+            for item in official_opf["manifest"]:
+                href = item["href"].replace("\\", "/")
+                if not (download_dir / href).exists():
+                    continue
+                media_type = item.get("media_type") or media_type_from_filename(href)
+                f.write(
+                    f'    <item id="{xml_attr(item["id"])}" href="{xml_attr(href)}" media-type="{xml_attr(media_type)}"/>\n'
+                )
+                written_ids.add(item["id"])
 
-        for rel in file_records:
-            rel_str = str(rel).replace(os.sep, "/")
-            item_id = re.sub(r"[^a-zA-Z0-9_-]", "_", rel_str)
-            media_type = media_type_from_filename(rel_str)
-            f.write(f'    <item id="{item_id}" href="{rel_str}" media-type="{media_type}"/>\n')
+            if "ncx" not in written_ids and (download_dir / "toc.ncx").exists():
+                f.write('    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>\n')
+        else:
+            f.write('    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>\n')
+            for rel in file_records:
+                rel_str = str(rel).replace(os.sep, "/")
+                if rel_str == "toc.ncx":
+                    continue
+                item_id = re.sub(r"[^a-zA-Z0-9_-]", "_", rel_str)
+                media_type = media_type_from_filename(rel_str)
+                f.write(
+                    f'    <item id="{xml_attr(item_id)}" href="{xml_attr(rel_str)}" media-type="{xml_attr(media_type)}"/>\n'
+                )
 
         f.write("  </manifest>\n")
         f.write('  <spine toc="ncx">\n')
-        for rel in xhtml_files:
-            item_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(rel).replace(os.sep, "/"))
-            f.write(f'    <itemref idref="{item_id}"/>\n')
+        if official_opf and official_opf.get("spine"):
+            manifest_ids = {item["id"] for item in official_opf.get("manifest", [])}
+            for itemref in official_opf["spine"]:
+                idref = itemref.get("idref")
+                if idref in manifest_ids:
+                    linear = itemref.get("linear", "yes")
+                    f.write(f'    <itemref idref="{xml_attr(idref)}" linear="{xml_attr(linear)}"/>\n')
+        else:
+            for rel in xhtml_files:
+                item_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(rel).replace(os.sep, "/"))
+                f.write(f'    <itemref idref="{xml_attr(item_id)}"/>\n')
         f.write("  </spine>\n")
+
+        if official_opf and official_opf.get("guide"):
+            f.write("  <guide>\n")
+            for ref in official_opf["guide"]:
+                href = ref.get("href", "")
+                if href and (download_dir / href).exists():
+                    f.write(
+                        f'    <reference type="{xml_attr(ref.get("type", ""))}" '
+                        f'title="{xml_attr(ref.get("title", ""))}" href="{xml_attr(href)}"/>\n'
+                    )
+            f.write("  </guide>\n")
+
         f.write("</package>\n")
 
     return opf_path
 
 
-def write_ncx(download_dir: Path, title: str) -> Path:
+def write_ncx(download_dir: Path, title: str, official_opf: dict | None = None) -> Path:
+    if official_opf and official_opf.get("manifest"):
+        for item in official_opf["manifest"]:
+            if (item.get("media_type") or "") == "application/x-dtbncx+xml":
+                candidate = download_dir / item["href"]
+                if candidate.exists():
+                    return candidate
+
     xhtml_files: list[Path] = []
     for root, _, files in os.walk(download_dir):
         for file in files:
@@ -329,9 +625,9 @@ def write_ncx(download_dir: Path, title: str) -> Path:
     return ncx_path
 
 
-def build_epub(download_dir: Path, epub_path: Path, title: str):
-    write_opf(download_dir, title)
-    write_ncx(download_dir, title)
+def build_epub(download_dir: Path, epub_path: Path, title: str, official_opf: dict | None = None):
+    write_ncx(download_dir, title, official_opf=official_opf)
+    write_opf(download_dir, title, official_opf=official_opf)
 
     ensure_dir(epub_path.parent)
     with zipfile.ZipFile(epub_path, "w") as archive:
@@ -358,6 +654,11 @@ def parse_args():
     parser.add_argument("start_url", help="Chapter URL to start from (chapter1 recommended)")
     parser.add_argument("--name", default="book", help="Output folder/epub base name")
     parser.add_argument("--max-pages", type=int, default=1000, help="Maximum files to download")
+    parser.add_argument(
+        "--opf-url",
+        default=None,
+        help="Official OPF URL (recommended for accurate title, cover, and spine order)",
+    )
     return parser.parse_args()
 
 
@@ -373,11 +674,17 @@ def main():
     epub_path = output_root / f"{name}.epub"
 
     print(f"Output root: {output_root}")
-    html_pages = crawl_and_download(start_url, download_dir, max_pages=args.max_pages)
+    crawl_result = crawl_and_download(start_url, download_dir, max_pages=args.max_pages, opf_url=args.opf_url)
+    html_pages = crawl_result["html_pages"]
+    official_opf = crawl_result["official_opf"]
     if not html_pages:
         raise SystemExit("No chapter pages were downloaded; nothing to package.")
 
-    build_epub(download_dir, epub_path, title=name)
+    book_title = name
+    if official_opf and official_opf.get("metadata", {}).get("title"):
+        book_title = official_opf["metadata"]["title"]
+
+    build_epub(download_dir, epub_path, title=book_title, official_opf=official_opf)
     print(f"Built EPUB: {epub_path}")
 
 
