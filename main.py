@@ -855,51 +855,97 @@ def parse_args():
     return parser.parse_args()
 
 
-def prompt_for_missing_inputs(args) -> tuple[str, str]:
-    start_url = (args.start_url or "").strip().strip("\"'")
-    name = (args.name or "").strip()
+def parse_url_list(raw_value: str) -> list[str]:
+    return [part.strip().strip("\"'") for part in raw_value.split(",") if part.strip().strip("\"'")]
+
+
+def derive_name_from_url(url: str, fallback_index: int | None = None) -> str:
+    parsed = urllib.parse.urlparse(url)
+    parts = [part for part in parsed.path.split("/") if part]
+
+    if "ebook" in parts:
+        ebook_index = parts.index("ebook")
+        if ebook_index + 1 < len(parts):
+            slug = parts[ebook_index + 1]
+            slug = re.sub(r"-\d+$", "", slug)
+            if slug:
+                return slug
+
+    basename = Path(parsed.path).name
+    if basename:
+        stem = Path(basename).stem
+        if stem:
+            return stem
+
+    if fallback_index is not None:
+        return f"book-{fallback_index}"
+
+    return "book"
+
+
+def prompt_for_missing_inputs(args) -> tuple[list[str], str | None]:
+    start_url = (args.start_url or "").strip()
+    name = (args.name or "").strip() or None
 
     if not start_url:
         if not sys.stdin.isatty():
             raise SystemExit("start_url is required (pass as argument or run interactively).")
-        start_url = input("Enter book URL: ").strip().strip("\"'")
+        start_url = input("Enter book URL(s), comma-separated: ").strip()
 
-    if not name:
-        if sys.stdin.isatty():
-            entered_name = input("Enter output name [book]: ").strip()
-            name = entered_name or "book"
-        else:
-            name = "book"
+    urls = parse_url_list(start_url)
+    if not urls:
+        raise SystemExit("At least one URL is required")
 
-    if not start_url:
-        raise SystemExit("start_url is required")
+    if len(urls) == 1 and not name and sys.stdin.isatty():
+        default_name = derive_name_from_url(urls[0])
+        entered_name = input(f"Enter output name [{default_name}]: ").strip()
+        name = entered_name or default_name
 
-    return start_url, name
+    if len(urls) > 1 and name:
+        print("INFO: --name is ignored when multiple URLs are provided; each URL gets its own output folder.")
+        name = None
+
+    return urls, name
 
 
 def main():
     args = parse_args()
-    raw_start_url, raw_name = prompt_for_missing_inputs(args)
-    start_url = normalize_url(raw_start_url)
+    raw_urls, raw_name = prompt_for_missing_inputs(args)
 
-    name = slugify(raw_name)
-    output_root = Path("output") / name
-    download_dir = output_root / "downloaded"
-    epub_path = output_root / f"{name}.epub"
+    failures: list[str] = []
+    for index, raw_url in enumerate(raw_urls, start=1):
+        start_url = normalize_url(raw_url)
+        chosen_name = raw_name if (len(raw_urls) == 1 and raw_name) else derive_name_from_url(start_url, index)
+        name = slugify(chosen_name)
 
-    print(f"Output root: {output_root}")
-    crawl_result = crawl_and_download(start_url, download_dir, max_pages=args.max_pages, opf_url=args.opf_url)
-    html_pages = crawl_result["html_pages"]
-    official_opf = crawl_result["official_opf"]
-    if not html_pages:
-        raise SystemExit("No chapter pages were downloaded; nothing to package.")
+        output_root = Path("output") / name
+        download_dir = output_root / "downloaded"
+        epub_path = output_root / f"{name}.epub"
 
-    book_title = name
-    if official_opf and official_opf.get("metadata", {}).get("title"):
-        book_title = official_opf["metadata"]["title"]
+        print("=" * 72)
+        print(f"[{index}/{len(raw_urls)}] Processing: {start_url}")
+        print(f"Output root: {output_root}")
 
-    build_epub(download_dir, epub_path, title=book_title, official_opf=official_opf)
-    print(f"Built EPUB: {epub_path}")
+        crawl_result = crawl_and_download(start_url, download_dir, max_pages=args.max_pages, opf_url=args.opf_url)
+        html_pages = crawl_result["html_pages"]
+        official_opf = crawl_result["official_opf"]
+        if not html_pages:
+            print("WARN: No chapter pages were downloaded; skipping EPUB build for this URL.")
+            failures.append(start_url)
+            continue
+
+        book_title = name
+        if official_opf and official_opf.get("metadata", {}).get("title"):
+            book_title = official_opf["metadata"]["title"]
+
+        build_epub(download_dir, epub_path, title=book_title, official_opf=official_opf)
+        print(f"Built EPUB: {epub_path}")
+
+    if failures:
+        print("=" * 72)
+        print("Completed with failures for these URLs:")
+        for failed in failures:
+            print(f"- {failed}")
 
 
 if __name__ == "__main__":

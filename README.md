@@ -28,6 +28,9 @@ Interactive mode (prompts for URL and output name):
 
 ```bash
 cd /Users/arch/Projects/book
+# Multiple URLs at once (comma-separated)
+uv run main.py "https://www.readanybook.com/ebook/the-hallmarked-man-765638,https://www.readanybook.com/ebook/the-big-splash-693318"
+
 uv run main.py
 ```
 
@@ -37,6 +40,9 @@ Landing-page mode (single highest URL):
 cd /Users/arch/Projects/book
 uv run main.py \
 	"https://www.readanybook.com/ebook/moby-dick-565572" \
+# In interactive mode, you can paste multiple URLs separated by commas.
+# Name auto-detection for readanybook uses the path segment after /ebook,
+# e.g. /ebook/the-hallmarked-man-765638 -> the-hallmarked-man
 	--name moby-dick \
 	--max-pages 2000
 ```
